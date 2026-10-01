@@ -1,0 +1,26 @@
+[project]
+name = "umbraco-spawn-harness"
+version = "0.1.0"
+description = "Spawn throwaway Umbraco sites of any version for testing: unattended install, SQLite, admin user."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+# Standard library only, on purpose: consumers install this from a git tag with `uv`, and it must run
+# anywhere Python 3.9+ and .NET are installed.
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/worm-brain/umbraco-spawn-harness"
+
+[project.scripts]
+umbraco-spawn-harness = "umbraco_spawn_harness.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
