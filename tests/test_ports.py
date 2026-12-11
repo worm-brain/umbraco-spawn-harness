@@ -1,3 +1,5 @@
+import json
+import shutil
 import socket
 import threading
 import time
@@ -8,7 +10,7 @@ from umbraco_spawn_harness import site
 from umbraco_spawn_harness.console import SpawnError
 from umbraco_spawn_harness.files import read_env, write_env
 from umbraco_spawn_harness.process import file_lock, port_bindable
-from umbraco_spawn_harness.site import _reserve_site, claim_port, free_port, release_port
+from umbraco_spawn_harness.site import Site, _reserve_site, claim_port, free_port, release_port
 
 SITE_ENV = {"SITE_NAME": "s", "UMBRACO_VERSION": "17.0.1", "PROJECT": "UmbracoSite"}
 
@@ -112,3 +114,26 @@ def test_file_lock_times_out_while_another_holder_has_it(tmp_path):
         with pytest.raises(SpawnError, match="Timed out"):
             with file_lock(tmp_path / "x.lock", timeout=0.2):
                 pass
+
+
+def registry_on_disk(cache):
+    """The raw ports.json, unfiltered, as `{port: folder}`."""
+    return {int(k): v for k, v in json.loads((cache / "ports.json").read_text(encoding="utf-8")).items()}
+
+
+def test_release_port_drops_the_entry_after_the_site_folder_was_deleted(tmp_path, isolated_cache, free_ports):
+    claim_port(44800, make_site_dir(tmp_path / "a", 44800))
+    shutil.rmtree(tmp_path / "a")
+
+    release_port(44800)
+
+    assert 44800 not in registry_on_disk(isolated_cache)
+
+
+def test_site_remove_drops_its_entry_from_the_registry(tmp_path, isolated_cache, monkeypatch, free_ports):
+    claim_port(44800, make_site_dir(tmp_path / "a", 44800))
+    monkeypatch.setattr(Site, "stop", lambda self: None)  # nothing is running
+
+    Site(tmp_path / "a").remove()
+
+    assert 44800 not in registry_on_disk(isolated_cache)

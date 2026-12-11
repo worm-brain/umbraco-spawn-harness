@@ -119,14 +119,17 @@ def claim_port(port, site_dir):
 
 
 def release_port(port):
-    """Forget a port's owner (the site was removed).
+    """Forget a port's owner (the site was removed), and prune claims whose site folder is gone.
+
+    Always rewrites the file: `Site.remove` deletes the folder first, after which the read below has already
+    filtered the entry out, so "only write if something was popped" left it in ports.json for good.
 
     :param port: the HTTPS port.
     """
     with _registry_lock():
         entries = _read_registry()
-        if entries.pop(int(port), None) is not None:
-            _write_registry(entries)
+        entries.pop(int(port), None)
+        _write_registry(entries)
 
 
 def free_port(root=None, first=FIRST_PORT):
