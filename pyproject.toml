@@ -1,6 +1,6 @@
 [project]
 name = "umbraco-spawn-harness"
-version = "0.2.0"
+version = "0.2.1"
 description = "Spawn throwaway Umbraco sites of any version for testing: unattended install, SQLite, admin user."
 readme = "README.md"
 license = "MIT"

@@ -18,13 +18,16 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .console import WINDOWS, SpawnError
 from .files import read_env, write_env
 from .nuget import resolve_umbraco_version
-from .process import kill_tree, pid_alive, port_in_use, port_owner_pids, remove_tree, run, spawn_detached
+from .process import (file_lock, kill_tree, pid_alive, port_bindable, port_in_use, port_owner_pids, remove_tree, run,
+                      spawn_detached)
 from .web import get_text, sign_in
 
 DEFAULT_PROJECT = "UmbracoSite"
@@ -60,6 +63,33 @@ def _registry_path():
     return cache_dir() / "ports.json"
 
 
+# How deep this thread is inside `_registry_lock`, so nested calls (claim_port inside _reserve_site) don't
+# deadlock on the OS lock they already hold.
+_lock_depth = threading.local()
+
+
+@contextmanager
+def _registry_lock():
+    """Serialise every read-modify-write of the port registry across processes (and threads) on this machine.
+
+    Re-entrant within a thread. Without it, spawns started together all read the same registry, all pick the
+    same first free port and only one site starts (worm-brain/planning#120).
+    """
+    if getattr(_lock_depth, "n", 0):
+        _lock_depth.n += 1
+        try:
+            yield
+        finally:
+            _lock_depth.n -= 1
+        return
+    with file_lock(cache_dir() / "ports.lock"):
+        _lock_depth.n = 1
+        try:
+            yield
+        finally:
+            _lock_depth.n = 0
+
+
 def _read_registry():
     """The port registry: `{port: site folder}` for every site that still exists, across all projects."""
     try:
@@ -82,9 +112,10 @@ def claim_port(port, site_dir):
     :param port: the HTTPS port.
     :param site_dir: the site's folder.
     """
-    entries = _read_registry()
-    entries[int(port)] = str(Path(site_dir).resolve())
-    _write_registry(entries)
+    with _registry_lock():
+        entries = _read_registry()
+        entries[int(port)] = str(Path(site_dir).resolve())
+        _write_registry(entries)
 
 
 def release_port(port):
@@ -92,23 +123,28 @@ def release_port(port):
 
     :param port: the HTTPS port.
     """
-    entries = _read_registry()
-    if entries.pop(int(port), None) is not None:
-        _write_registry(entries)
+    with _registry_lock():
+        entries = _read_registry()
+        if entries.pop(int(port), None) is not None:
+            _write_registry(entries)
 
 
 def free_port(root=None, first=FIRST_PORT):
-    """The first port from `first` that is not listening and not claimed by an existing site.
+    """The first port from `first` that no existing site claims and that is neither listening nor unbindable.
+
+    This only looks; to keep the port, claim it under the same lock (as `scaffold` does), or a concurrent
+    spawn can pick it too.
 
     :param root: a sites folder whose sites also count as claimed (covers sites made before the registry).
     :param first: where to start looking.
     :returns: the port.
     """
-    claimed = set(_read_registry())
+    with _registry_lock():
+        claimed = set(_read_registry())
     if root:
         claimed |= {s.port for s in list_sites(root)}
     port = first
-    while port in claimed or port_in_use(port):
+    while port in claimed or port_in_use(port) or not port_bindable(port):
         port += 1
     return port
 
@@ -387,18 +423,16 @@ def scaffold(root, name=None, umbraco="latest", *, port=None, admin=None, projec
     site_dir = root / name
     if site_dir.exists():
         raise SpawnError(f"{site_dir} already exists.")
-    port = port or free_port(root)
-    if port_in_use(port):
+    if port and port_in_use(port):
         raise SpawnError(f"Port {port} is already in use.")
     admin = {**DEFAULT_ADMIN, **(admin or {})}
     sdk = check_sdk(version)
 
     hive = install_templates(version)
     print(f"Scaffolding Umbraco {version} into {site_dir} (restore can take a few minutes)", flush=True)
-    (site_dir / "logs").mkdir(parents=True)
+    port = _reserve_site(root, site_dir, port, {"SITE_NAME": name, "UMBRACO_VERSION": version, "PROJECT": project})
     if sdk is not None:
         write_global_json(site_dir, sdk)  # before dotnet new, which resolves the SDK from site_dir too
-    claim_port(port, site_dir)
     res = run(["dotnet", "new", "umbraco", "-n", project, "--friendly-name", admin["name"], "--email", admin["email"],
                "--password", admin["password"], "--development-database-type", "SQLite", "--debug:custom-hive", hive],
               cwd=site_dir, capture_output=True)
@@ -407,14 +441,41 @@ def scaffold(root, name=None, umbraco="latest", *, port=None, admin=None, projec
         remove_tree(site_dir)
         raise SpawnError(f"dotnet new umbraco failed:\n{(res.stdout + res.stderr).strip()[-2000:]}")
 
-    write_env(site_dir / "site.env", {"SITE_NAME": name, "UMBRACO_VERSION": version, "PORT": port,
-                                      "HOST": f"https://localhost:{port}", "PROJECT": project})
     admin_file = site_dir / "admin.json"
     # Local throwaway site, so a plaintext password is fine; keep it private to the user anyway.
     admin_file.write_text(json.dumps(admin, indent=2), encoding="utf-8")
     if not WINDOWS:
         os.chmod(admin_file, 0o600)
     return Site(site_dir)
+
+
+def _reserve_site(root, site_dir, port, env):
+    """Pick (unless given) and claim a port, and create the site folder with its site.env, in one locked step.
+
+    Picking and claiming under one registry lock is what gives concurrent spawns distinct ports. site.env is
+    written here, not after `dotnet new`, because the registry drops claims whose folder has no site.env: a
+    claim without one would vanish for every other spawn during the minutes `dotnet new` takes.
+
+    :param root: the sites folder.
+    :param site_dir: the new site's folder (must not exist yet).
+    :param port: an explicit port, used as given; None to take the first free one.
+    :param env: site.env values other than PORT and HOST.
+    :returns: the port.
+    :raises SpawnError: when the folder appeared meanwhile (a concurrent spawn with the same name).
+    """
+    with _registry_lock():
+        port = port or free_port(root)
+        site_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            site_dir.mkdir()  # not exist_ok: a same-named concurrent spawn must fail, not share the folder
+        except FileExistsError:
+            raise SpawnError(f"{site_dir} already exists.") from None
+        (site_dir / "logs").mkdir()
+        write_env(site_dir / "site.env", {"SITE_NAME": env["SITE_NAME"], "UMBRACO_VERSION": env["UMBRACO_VERSION"],
+                                          "PORT": port, "HOST": f"https://localhost:{port}",
+                                          "PROJECT": env["PROJECT"]})
+        claim_port(port, site_dir)
+    return port
 
 
 def create_site(root, name=None, umbraco="latest", *, port=None, admin=None, packages=(), start=True):
