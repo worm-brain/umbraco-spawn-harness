@@ -12,6 +12,7 @@ from .site import DEFAULT_ADMIN, Site, create_site, list_sites
 EXAMPLES = """examples:
   umbraco-spawn-harness create --umbraco 17.0.1
   umbraco-spawn-harness create --umbraco 18 --name v18-smoke --package Umbraco.Forms
+  umbraco-spawn-harness create --umbraco 19
   umbraco-spawn-harness list
   umbraco-spawn-harness stop v18-smoke
   umbraco-spawn-harness remove v18-smoke
