@@ -85,7 +85,8 @@ class ManagementApi:
 
     :param host: the site's base URL, e.g. `https://localhost:44800`.
     :param http: the `Http` client holding the session cookies.
-    :param token: the bearer access token.
+    :param token: the bearer access token, or None for a cookie session (Umbraco 19+), where the session
+        cookies alone authenticate and no Authorization header is sent.
     """
 
     def __init__(self, host, http, token):
@@ -106,7 +107,9 @@ class ManagementApi:
         :returns: a tuple of the status code, the response headers and the decoded body.
         :raises urllib.error.URLError: when the server can't be reached.
         """
-        hdrs = {"Authorization": f"Bearer {self.token}", **(headers or {})}
+        # A cookie session (token None) must not send a Bearer header; the cookie jar authenticates it.
+        hdrs = {"Authorization": f"Bearer {self.token}"} if self.token is not None else {}
+        hdrs.update(headers or {})
         return self.http.request(method, self.base + path, json_body=json_body, form=form, headers=hdrs, timeout=timeout)
 
     def json(self, method, path, **kw):
@@ -127,15 +130,21 @@ class ManagementApi:
 def sign_in(host, email, password):
     """Sign in to a site's backoffice and return a Management API session for that user.
 
-    Uses the backoffice's own authorization-code + PKCE flow (client `umbraco-back-office`). From v17 the
-    code and tokens are kept in secure cookies and the JSON carries "[redacted]" placeholders, so whatever
-    is returned is passed straight back and the cookie jar does the rest (older versions get real values).
+    Logs in with the backoffice login endpoint, then probes `GET /user/current` with cookies only:
+
+    - 200 (Umbraco 19+): the login cookie is already a Management API session, so the result is a
+      cookie session (`token` None, no Authorization header). The PKCE authorize step returns 400 there.
+    - anything else (Umbraco 14-18): runs the backoffice's own authorization-code + PKCE flow (client
+      `umbraco-back-office`). From v17 the code and tokens are kept in secure cookies and the JSON carries
+      "[redacted]" placeholders, so whatever is returned is passed straight back as the Bearer token and
+      the cookie jar does the rest (older versions get real values).
+
     Needs Umbraco 14+ (the Management API).
 
     :param host: the site's base URL.
     :param email: the user's login (email).
     :param password: the user's password.
-    :returns: a signed-in `ManagementApi`.
+    :returns: a signed-in `ManagementApi` (a cookie session on 19+, a Bearer one before).
     :raises SpawnError: when any step of the sign-in fails.
     """
     api = f"{host}/umbraco/management/api/v1"
@@ -145,6 +154,11 @@ def sign_in(host, email, password):
                                json_body={"username": email, "password": password})
     if status >= 400:
         raise SpawnError(f"Backoffice login as {email} failed (HTTP {status}).")
+
+    # Umbraco 19+ accepts the login cookie on the Management API directly; earlier versions answer 401.
+    status, _, _ = web.request("GET", f"{api}/user/current")
+    if status == 200:
+        return ManagementApi(host, web, None)
 
     verifier, challenge = pkce_pair()
     redirect = f"{host}/umbraco/oauth_complete"

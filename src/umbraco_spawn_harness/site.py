@@ -2,6 +2,7 @@
 
 A site is a folder `<root>/<name>/` holding:
 
+- `global.json`   pins the .NET SDK major the Umbraco version needs (when it is known)
 - `site.env`      SITE_NAME, UMBRACO_VERSION, PORT, HOST, PROJECT (bash-sourceable `KEY=value`)
 - `admin.json`    the unattended admin user's name, email and password
 - `<PROJECT>/`    the Umbraco project (`dotnet new umbraco`, SQLite database under umbraco/Data)
@@ -30,6 +31,9 @@ DEFAULT_PROJECT = "UmbracoSite"
 DEFAULT_ADMIN = {"name": "Administrator", "email": "admin@example.com", "password": "Password1234!"}
 FIRST_PORT = 44800
 NAME_PATTERN = r"[A-Za-z0-9._-]+"
+
+# The .NET SDK major each Umbraco major builds with. Majors not listed here are not checked.
+SDK_FOR_UMBRACO = {17: 10, 18: 10, 19: 11}
 
 
 # ---------------------------------------------------------------- cache --
@@ -156,7 +160,8 @@ class Site:
         cmd = ["dotnet", "add", self.project, "package", package]
         cmd += ["--version", version] if version else []
         cmd += ["--source", source] if source else []
-        res = run(cmd, capture_output=True)
+        # Run from the site folder so its global.json (not a parent repo's) picks the SDK.
+        res = run(cmd, cwd=self.dir, capture_output=True)
         if res.returncode:
             raise SpawnError(f"Adding {package} failed:\n{(res.stdout + res.stderr).strip()[-2000:]}")
 
@@ -168,7 +173,9 @@ class Site:
         log_path = self.dir / "logs" / "build.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "wb") as log:
-            code = run(["dotnet", "build", self.project, "-nologo", "-v", "q"], stdout=log, stderr=log).returncode
+            # cwd: the site folder's global.json picks the SDK (dotnet resolves it from cwd, not the project).
+            code = run(["dotnet", "build", self.project, "-nologo", "-v", "q"], cwd=self.dir, stdout=log,
+                       stderr=log).returncode
         if code:
             tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
             raise SpawnError(f"Build failed (full log: {log_path})\n{tail}")
@@ -288,6 +295,54 @@ def list_sites(root):
 
 
 # ------------------------------------------------------------- scaffold --
+def sdk_major_for(umbraco_version):
+    """The .NET SDK major an Umbraco version builds with.
+
+    :param umbraco_version: an exact Umbraco version, e.g. `19.0.0` or `18.1.0-rc`.
+    :returns: the SDK major (e.g. 11), or None for a major not in `SDK_FOR_UMBRACO`.
+    """
+    return SDK_FOR_UMBRACO.get(int(umbraco_version.split(".")[0]))
+
+
+def installed_sdk_majors():
+    """The majors of the installed .NET SDKs, from `dotnet --list-sdks`.
+
+    :returns: a set of ints, e.g. `{8, 10, 11}`; empty when the command fails.
+    """
+    res = run(["dotnet", "--list-sdks"], capture_output=True)
+    if res.returncode:
+        return set()
+    # Lines look like "10.0.116 [C:\Program Files\dotnet\sdk]".
+    return {int(m.group(1)) for m in re.finditer(r"^(\d+)\.", res.stdout, re.MULTILINE)}
+
+
+def check_sdk(umbraco_version):
+    """Fail early when the .NET SDK an Umbraco version needs isn't installed.
+
+    :param umbraco_version: the exact Umbraco version.
+    :returns: the required SDK major, or None when the version's major is unknown (nothing checked).
+    :raises SpawnError: when the required SDK major isn't installed.
+    """
+    sdk = sdk_major_for(umbraco_version)
+    if sdk is not None and sdk not in installed_sdk_majors():
+        raise SpawnError(f"Umbraco {umbraco_version} needs the .NET {sdk} SDK, which isn't installed "
+                         f"(see `dotnet --list-sdks`).")
+    return sdk
+
+
+def write_global_json(site_dir, sdk_major):
+    """Write a global.json pinning an SDK major into the site folder.
+
+    Without it, a global.json in a parent folder (e.g. the consuming repo's) would choose the SDK.
+    `latestFeature` rolls forward to the newest installed `<major>.0.x` SDK.
+
+    :param site_dir: the site's folder.
+    :param sdk_major: the SDK major, e.g. 11.
+    """
+    pin = {"sdk": {"version": f"{sdk_major}.0.100", "rollForward": "latestFeature"}}
+    (Path(site_dir) / "global.json").write_text(json.dumps(pin, indent=2) + "\n", encoding="utf-8")
+
+
 def install_templates(version):
     """Install Umbraco.Templates <version> into its own cached hive (never the global templates).
 
@@ -298,8 +353,10 @@ def install_templates(version):
     hive = cache_dir() / "templates" / version
     if not hive.is_dir():
         print(f"Installing Umbraco.Templates {version} (cached in {hive})", flush=True)
+        # cwd: the cache, so a global.json in the caller's folder can't pick a missing SDK.
+        hive.parent.mkdir(parents=True, exist_ok=True)
         if run(["dotnet", "new", "install", f"Umbraco.Templates@{version}", "--debug:custom-hive", hive],
-               stdout=subprocess.DEVNULL).returncode:
+               cwd=hive.parent, stdout=subprocess.DEVNULL).returncode:
             remove_tree(hive)
             raise SpawnError(f"Installing Umbraco.Templates {version} failed.")
     return hive
@@ -319,8 +376,8 @@ def scaffold(root, name=None, umbraco="latest", *, port=None, admin=None, projec
         admin@example.com / Password1234!).
     :param project: the project folder and name inside the site.
     :returns: the new `Site`.
-    :raises SpawnError: when dotnet is missing, the version isn't on nuget.org, the name is invalid or
-        taken, the port is busy, or `dotnet new` fails.
+    :raises SpawnError: when dotnet or the .NET SDK the version needs is missing, the version isn't on
+        nuget.org, the name is invalid or taken, the port is busy, or `dotnet new` fails.
     """
     shutil.which("dotnet") or _fail("'dotnet' is required but not installed.")
     version = resolve_umbraco_version(umbraco) or _fail(f"No Umbraco.Templates version matching '{umbraco}' on nuget.org.")
@@ -334,10 +391,13 @@ def scaffold(root, name=None, umbraco="latest", *, port=None, admin=None, projec
     if port_in_use(port):
         raise SpawnError(f"Port {port} is already in use.")
     admin = {**DEFAULT_ADMIN, **(admin or {})}
+    sdk = check_sdk(version)
 
     hive = install_templates(version)
     print(f"Scaffolding Umbraco {version} into {site_dir} (restore can take a few minutes)", flush=True)
     (site_dir / "logs").mkdir(parents=True)
+    if sdk is not None:
+        write_global_json(site_dir, sdk)  # before dotnet new, which resolves the SDK from site_dir too
     claim_port(port, site_dir)
     res = run(["dotnet", "new", "umbraco", "-n", project, "--friendly-name", admin["name"], "--email", admin["email"],
                "--password", admin["password"], "--development-database-type", "SQLite", "--debug:custom-hive", hive],

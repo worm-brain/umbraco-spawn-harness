@@ -14,7 +14,7 @@ from .site import (DEFAULT_ADMIN, Site, cache_dir, claim_port, create_site, free
                    release_port, scaffold)
 from .web import INSECURE, Http, ManagementApi, get_text, pkce_pair, sign_in
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "DEFAULT_ADMIN", "INSECURE", "WINDOWS", "Http", "ManagementApi", "Site", "SpawnError", "cache_dir", "claim_port",
