@@ -25,3 +25,4 @@ def fake_nuget(monkeypatch):
 def free_ports(monkeypatch):
     """Report every port as free, so tests don't depend on what this machine is running."""
     monkeypatch.setattr(site, "port_in_use", lambda port: False)
+    monkeypatch.setattr(site, "port_bindable", lambda port: True)

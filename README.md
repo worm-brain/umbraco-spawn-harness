@@ -20,7 +20,7 @@ so `admin_session()` can't work).
 ## Command line
 
 ```bash
-uvx --from git+https://github.com/worm-brain/umbraco-spawn-harness@v0.2.0 umbraco-spawn-harness create --umbraco 17.0.1
+uvx --from git+https://github.com/worm-brain/umbraco-spawn-harness@v0.2.1 umbraco-spawn-harness create --umbraco 17.0.1
 ```
 
 | Command | Does |
@@ -41,7 +41,7 @@ Pin a tag in your script's inline metadata ([PEP 723](https://peps.python.org/pe
 ```python
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["umbraco-spawn-harness @ git+https://github.com/worm-brain/umbraco-spawn-harness@v0.2.0"]
+# dependencies = ["umbraco-spawn-harness @ git+https://github.com/worm-brain/umbraco-spawn-harness@v0.2.1"]
 # ///
 from umbraco_spawn_harness import scaffold
 
@@ -83,7 +83,9 @@ than adding keys to these.
 Template installs (one per Umbraco version, never touching your global `dotnet new` templates) and a port
 registry live in `%LOCALAPPDATA%\umbraco-spawn-harness` (Windows), `~/Library/Caches/umbraco-spawn-harness`
 (macOS) or `~/.cache/umbraco-spawn-harness` (Linux). Override with `UMBRACO_SPAWN_HARNESS_CACHE`. Because of the
-registry, sites in different projects never pick the same port, even while one is stopped.
+registry, sites in different projects never pick the same port, even while one is stopped. Picking and claiming
+a port happens under a lock file (`ports.lock`) in that folder, so spawns started at the same moment get distinct
+ports; a port something else is listening on, or that the OS won't let us bind, is skipped.
 
 ## Developing
 

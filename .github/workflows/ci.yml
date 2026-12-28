@@ -21,7 +21,8 @@ concurrency:
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    # ubuntu-latest (26.04) has no Python 3.9 build; 24.04 still does, and 3.9 is our floor.
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         python: ["3.9", "3.13"]

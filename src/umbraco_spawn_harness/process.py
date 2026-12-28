@@ -1,4 +1,5 @@
 """Cross-platform process, port and filesystem helpers, without `lsof`, `pkill` or `rm -rf`."""
+import errno
 import os
 import shutil
 import signal
@@ -7,8 +8,9 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 
-from .console import WINDOWS
+from .console import WINDOWS, SpawnError
 
 
 def run(cmd, **kw):
@@ -40,6 +42,78 @@ def port_in_use(port):
         except OSError:
             continue  # e.g. IPv6 disabled
     return False
+
+
+def port_bindable(port):
+    """True when this process could bind localhost:<port> (IPv4, and IPv6 where available).
+
+    Catches what a connect probe misses: a port bound but not yet listening, or one inside a range the OS
+    reserves (Windows excludes ranges for Hyper-V/WSL, and binding there fails with "access denied").
+
+    :param port: the TCP port.
+    :returns: whether the port can be bound right now.
+    """
+    for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            s = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue  # e.g. IPv6 disabled
+        with s:
+            try:
+                s.bind((addr, int(port)))
+            except OSError as e:
+                if family == socket.AF_INET6 and e.errno == errno.EADDRNOTAVAIL:
+                    continue  # ::1 not configured on this host
+                return False
+    return True
+
+
+@contextmanager
+def file_lock(path, timeout=60.0):
+    """Hold an exclusive OS lock on a file for the duration of a `with` block, across processes.
+
+    The OS drops the lock when its holder exits, so a crashed process never leaves it stuck.
+
+    :param path: the lock file (created if missing; its content is irrelevant).
+    :param timeout: seconds to wait for another holder before giving up.
+    :raises SpawnError: when the lock is still held after `timeout` seconds.
+    """
+    os.makedirs(os.path.dirname(os.fspath(path)) or ".", exist_ok=True)
+    with open(path, "a+b") as f:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                _lock(f)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise SpawnError(f"Timed out waiting for the lock on {path}.") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(f)
+
+
+def _lock(f):
+    """Take a non-blocking exclusive lock on the first byte of an open file; OSError when already held."""
+    if WINDOWS:
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(f):
+    if WINDOWS:
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def pid_alive(pid):
